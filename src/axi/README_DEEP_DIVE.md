@@ -1,11 +1,9 @@
 # taxi AXI RTL 精读手册
 
-> 本文与同目录的 [README_LEARNING.md](README_LEARNING.md) 分工不同:
-> - `README_LEARNING.md` 是**概览 + 地图**, 回答"这个库有什么、每个模块干什么"。
-> - **本文是"逐行精读 + 时序推导"**, 回答"这行代码为什么这么写、握手到底在第几拍发生、参数改动会连锁影响什么"。
+> **本文定位**: 面向 `src/axi/` 全套 AXI4 / AXI4-Lite / AXI4-Lite-to-APB RTL 模块的**逐行精读 + 时序推导 + 踩坑验证手册**，回答"模块怎么组织、这行代码为什么这么写、握手到底在第几拍发生、参数改动会连锁影响什么"。
 >
-> 阅读本文的前提: 知道 `valid/ready` 是什么, 但**不要求**你写过 AXI。
-> 本文所有波形数据都来自本机实跑(见 §1.4), 不是示意图; 凡是"实测"二字, 都可以用 `lab/` 下的 testbench 复现。
+> 阅读本文的前提: 知道 `valid/ready` 是什么，但**不要求**你写过 AXI。
+> 本文所有波形数据、仿真日志、以及编译矩阵均来自本机实测（见 §1.4 与 §11.7）；核心波形可用 `lab/` 下的 standalone testbench 复现，完整随机回归可直接运行 `src/axi/tb/` 下的 cocotb + Verilator 5.050 测试。
 
 ---
 
@@ -16,11 +14,16 @@
 - [§3 代码骨架: 这个库的六条写法约定](#3-代码骨架这个库的六条写法约定)
 - [§4 第一块积木: register 的三种类型](#4-第一块积木register-的三种类型)
 - [§5 RAM 系列](#5-ram-系列)
+  - [5.5 真双口与 RAM 接口家族 (`dp_ram` / `ram_if_*`)](#55-taxi_axi_dp_ramsv-真双口与-ram-接口家族)
 - [§6 FIFO](#6-fifo)
-- [§7 Adapter: 位宽转换](#7-adapter位宽转换)
+- [§7 Adapter: 位宽与协议转换](#7-adapter-位宽与协议转换)
+  - [7.7 读路径 `taxi_axi_adapter_rd.sv` 对照](#77-读路径-taxi_axi_adapter_rdsv-对照)
+  - [7.8 协议转换 `taxi_axi_axil_adapter_wr/rd.sv`](#78-协议转换-taxi_axi_axil_adapter_wrrdsv)
+  - [7.9 AXI-Lite 位宽转换与逆向升格 (`axil_adapter` / `axil_axi_adapter`)](#79-axi-lite-位宽转换与逆向升格)
 - [§8 Crossbar: 全连接交换](#8-crossbar全连接交换)
+  - [8.9 Crossbar 读路径 `M_ISSUE` 与 AXI-Lite 双 FIFO 架构](#89-crossbar-读路径-m_issue-与-axi-lite-双-fifo-架构)
 - [§9 Interconnect: 共享通路交换](#9-interconnect共享通路交换)
-- [§10 Tie / 1s 封装 / 双口 RAM](#10-tie--1s-封装--双口-ram)
+- [§10 Tie / 1s 封装 / APB 桥接与 AXI4 vs AXI-Lite 对照](#10-tie--1s-封装--apb-桥接与-axi4-vs-axi-lite-对照)
 - [§11 参数联动速查与踩坑清单](#11-参数联动速查与踩坑清单)
   - [11.7 一份实测记录: 11 行隐式跨层次引用](#117-一份实测记录-11-行隐式跨层次引用-在库里能编过-在你工程里编不过)
 - [§12 动手实验](#12-动手实验)
@@ -92,38 +95,39 @@ taxi_axi_if #(.DATA_W(DATA_W), .ADDR_W(ADDR_W+16), .STRB_W(STRB_W), .ID_W(ID_W))
 
 接口的 `ADDR_W` 开成了 `ADDR_W+16`, 比 DUT 的地址宽。这是在验证 §3.4 说的"`$fatal` 只在 DUT 地址宽于接口时才报错, 反过来(接口更宽)是合法的" —— DUT 只解码低 16 位, 高位被忽略。**这是一个免费的负向测试**: 如果哪天有人把比较写成了全宽相等, 这个 TB 会立刻失败。
 
-### 1.4 本机实测环境(重要: 先看这段再敲命令)
+### 1.4 本机实测环境（两条路线均已打通）
 
-本机环境: verilator 5.032, iverilog 12.0, Python 3.14.4, cocotb 2.1.0。
+本机当前环境已升级并验证通过：
 
-**cocotb 路线在本机跑不通, 有两个硬原因**:
+- **Verilator `5.050`**（安装于 `~/.local/bin/verilator` 并已软链至 `.venv/bin/verilator`，与仓库 `.github/workflows/regression-tests.yml` CI 版本一致）
+- **liblz4 `v1.10.0`**（安装于 `~/.local/lib`，已注入 `~/.local/share/verilator/include/verilated.mk`，支持 `WAVES=1` 生成 `.fst` 波形）
+- **Python `3.14.4` + cocotb `2.1.0` + cocotbext-axi + pytest**（位于仓库 `.venv`）
+- **iverilog `12.0`**（仅用于不支持 `interface modport` 端口的极简对照；`src/axi` RTL 全部使用 SV interface 端口，所以 `SIM=icarus` 仍会报 `syntax error / Errors in port declarations`）
 
-```
-$ make SIM=verilator
-Makefile.verilator:29: *** cocotb requires Verilator 5.036 or later, but using 5.032.  Stop.
+现在有两条都已实测通过的实验路线：
 
-$ make SIM=icarus
-../../rtl/taxi_axi_ram.sv:32: syntax error
-Errors in port declarations
-```
+1. **路线 A（官方 cocotb + pytest 回归 + FST 波形，推荐用于随机压力测试与参数矩阵）**：
+   ```bash
+   # 在仓库根目录激活 PATH（含 ~/.local/bin 与 .venv/bin）
+   .venv/bin/pytest src/axi/tb/taxi_axi_ram/test_taxi_axi_ram.py -k "32" -v
 
-- 前者是 cocotb 2.1.0 的硬门槛(要求 verilator ≥ 5.036), 而 apt 源里只有 5.032。
-- 后者是因为 `taxi_axi_ram.sv` 的端口是 `taxi_axi_if.wr_slv s_axi_wr` —— **interface modport 作为端口**, iverilog 不支持。
+   # 单独看某模块波形（生成 dump.fst，可用 gtkwave / surfer 打开）
+   cd src/axi/tb/taxi_axi_ram
+   make SIM=verilator WAVES=1
+   ```
+   > 若测试集较大（如 `taxi_axi_crossbar` 默认会跑全套随机/并发组合），可用 `COCOTB_TEST_FILTER` 和 `-k` 精确过滤单个用例，例如：
+   > `COCOTB_TEST_FILTER=run_test_stress .venv/bin/pytest src/axi/tb/taxi_axi_crossbar/test_taxi_axi_crossbar.py -k "4-4-8" -v`
 
-降级 cocotb 也不行: `cocotb 2.0.1 only supports a maximum Python version of 3.13.`, 而系统只有 Python 3.14。
+2. **路线 B（Verilator `--binary --timing` 极简 SV 追踪，推荐用于逐拍学习 RTL）**：
+   ```bash
+   cd src/axi/lab
+   verilator --binary --timing -j 4 -Wno-fatal --top-module tb_axi_ram_trace \
+     -o trace ../rtl/taxi_axi_if.sv ../rtl/taxi_axi_ram.sv tb_axi_ram_trace.sv
+   ./obj_dir/trace
+   ```
+   Verilator 5.050 已完整支持 `$fatal(0, "... %m")` 与多 `interface` 数组端口，`--binary --timing` 可以直接编译 `taxi_axi_ram.sv` 等原版 RTL 并逐拍 `$display`，不需要 Python、不需要复制删 `%m`。
 
-**本文全部改用 verilator 自带的 SV 仿真能力, 完全绕开 cocotb**:
-
-```bash
-cd src/axi/lab
-verilator --binary --timing -j 4 -Wno-fatal --top-module tb_axi_ram_trace \
-  -o trace ../rtl/taxi_axi_if.sv ../rtl/taxi_axi_ram.sv tb_axi_ram_trace.sv
-./obj_dir/trace
-```
-
-`--binary --timing` 让 verilator 直接编译 SystemVerilog testbench(含 `initial`、`#delay`、`$display`), 不需要 Python、不需要 cocotb、不需要 Makefile。**这是学 RTL 最省事的路径**, 建议你把它当默认手段; cocotb 留给需要随机化/覆盖率的大型回归。
-
-> ⚠️ 文档里所有 `make SIM=...` 形式的命令都**标注了版本前提**。本机实测用的是 `verilator --binary --timing`, 这条路径已验证可用。
+> ⚠️ 历史版本踩坑提示（见 §11.7）：如果你在系统默认 `/usr/bin/verilator`（apt 旧版 `5.032`）下运行，cocotb 2.1.0 会因 `VLT_MIN := 5.036` 拒跑，且旧版不支持 interface 数组端口与 `$fatal(... %m)`。请确认 `which verilator` 指向 `5.050`。
 
 ### 1.5 一个必须改掉的坏习惯
 
@@ -164,26 +168,26 @@ endtask
 AW/AR: 只走一趟, 携带"这笔突发怎么寻址"
 W:     每拍一个 beat, 直到 wlast
 B:     每笔突发一个响应
-R:     ���拍一个 beat, 直到 rlast
+R:     每拍一个 beat, 直到 rlast
 ```
 
 关键点: **AW 和 W 没有先后约束**。主机可以先发 W 再发 AW, 甚至交叉。从机必须能同时缓存两者 —— 这就是为什么 `taxi_axi_crossbar_wr.sv` 里有一堆 `w_select_reg` 的"粘住"逻辑(§8.4)。
 
-`taxi_axi_if.sv` 里的信号(261 行, 全库的唯一定义处):
+`taxi_axi_if.sv`(261 行) 和 `taxi_axil_if.sv`(175 行) 是全库各自的两处唯一接口定义，均提供 6 个 `modport`（`wr_mst`、`rd_mst`、`wr_slv`、`rd_slv`、`wr_mon`、`rd_mon`）：
 
 | 通道 | 信号 | 宽度 | 含义 |
 |---|---|---|---|
-| AW | `awid` | `ID_W` | 事务标签, 响应时原样带回 |
+| AW | `awid` | `ID_W` | 事务标签, 响应时原样带回（AXI-Lite 无） |
 | | `awaddr` | `ADDR_W` | 起始字节地址 |
-| | `awlen` | 8 | 突发长度 − 1(0 表示 1 拍) |
-| | `awsize` | 3 | 每拍字节数 = `2**awsize` |
-| | `awburst` | 2 | `00` FIXED, `01` INCR, `10` WRAP |
-| | `awlock` `awcache[3:0]` `awprot[2:0]` `awqos[3:0]` `awregion[3:0]` | | 属性, 多数从机忽略; **`awprot[1]` 是安全位, crossbar 会用它做访问控制**(§8.2) |
-| | `awuser` | `AWUSER_W` | 用户自定义, 需 `AWUSER_EN` |
-| | `awvalid` / `awready` | 1 | 握手 |
-| W | `wdata` `wstrb` `wlast` `wuser` `wvalid` `wready` | | `wstrb` 每 bit 管一个字节,**窄传输靠它定位** |
-| B | `bid` `bresp[1:0]` `buser` `bvalid` `bready` | | `bresp`: `00` OKAY, `10` SLVERR, `11` DECERR |
-| AR/R | 同 AW/W/B, 无 `awlen` 的应答概念 | | `rresp` 在**每一拍**都出现, 不是只在 last |
+| | `awlen` | `8` | 突发长度 − 1(0 表示 1 拍；AXI-Lite 无) |
+| | `awsize` | `3` | 每拍字节数 = `2**awsize`（AXI-Lite 无） |
+| | `awburst` | `2` | `00` FIXED, `01` INCR, `10` WRAP（AXI-Lite 无） |
+| | `awlock` `awcache[3:0]` `awprot[2:0]` `awqos[3:0]` `awregion[3:0]` | | 属性, 多数从机忽略; **`awprot[1]` 是安全位, crossbar 会用它做访问控制**(§8.2)；AXI-Lite 仅保留 `awprot` |
+| | `awuser` | `AWUSER_W` | 用户自定义, 需 `AWUSER_EN`（AXI4 与 AXI-Lite 均支持） |
+| | `awvalid` / `awready` | `1` | 握手 |
+| W | `wdata` `wstrb` `wlast` `wuser` `wvalid` `wready` | | `wstrb` 每 bit 管一个字节,**窄传输靠它定位**（AXI-Lite 无 `wlast`） |
+| B | `bid` `bresp[1:0]` `buser` `bvalid` `bready` | | `bresp`: `00` OKAY, `10` SLVERR, `11` DECERR（AXI-Lite 无 `bid`） |
+| AR/R | 同 AW/W/B, 无独立应答通道 | | `rresp` 在**每一拍**都出现, 不是只在 last（AXI-Lite 无 `rid`/`rlast` 及 AR burst/cache 等属性） |
 
 ### 2.2 握手的三条铁律(决定了所有 FSM 的写法)
 
@@ -331,7 +335,9 @@ localparam ID_W   = s_axi_wr.ID_W;
 
 **为什么重要**: interface 的 `parameter` 在例化时确定, 模块里再去 `parameter` 一遍就产生了**两个配置源**, 用户忘改一处就是灾难。所以模块的参数表里通常只有"行为参数"(`REG_TYPE`、`PIPELINE_OUTPUT`、`CONVERT_BURST`), 没有"位宽参数"。
 
-例外是 `taxi_axi_ram.sv` / `taxi_axi_dp_ram.sv`: 它们要 `ADDR_W`, 因为**存储深度不能从 AXI 接口推出来** —— 一个 32 位地址的接口可以接 64KB 也可以接 4GB 的 RAM。所以这几个模块的 `ADDR_W` 是独立的, 并且配有自检(§3.4)。
+例外有两类：
+1. **内置存储模块**（`taxi_axi_ram.sv` / `taxi_axi_dp_ram.sv` / `taxi_axil_dp_ram.sv`）：它们要显式声明 `ADDR_W`，因为**存储深度不能从 AXI 接口推出来** —— 一个 32 位地址的接口可以接 64KB 也可以接 4GB 的 RAM，所以需要独立 `ADDR_W` 并配宽度自检（§3.4）。
+2. **RAM 接口桥模块**（`taxi_axi_ram_if_wr.sv` / `taxi_axi_ram_if_rd.sv` / `taxi_axi_ram_if_rdwr.sv`）：除了独立的 `ADDR_W`，当外部 SRAM 端口需要独立的 `RAM_ADDR_W` / `RAM_DATA_W` 时也可解耦。
 
 ### 3.3 约定三: `T'(expr)` 位宽转型, 不用 `$signed`
 
@@ -677,17 +683,17 @@ WRITE_STATE_RESP: begin
 end
 ```
 
-**那个"快路径"值得单独说**: 如果主机 `bready` 已经为高(或者当前没有 B 在等待), 那么最后一拍写完就可以**直接**拉 `bvalid` 并回 IDLE, 省掉一个 IDLE 周期。实测中这条路径生效了 —— §5.3 的 `E8` 拍: W 的 last 拍握手, **同一拍** `B v1 r1` 出现, 状态已从 BURST(1) 回到 IDLE(0)。
+**那个"快路径"值得单独说**: 当 `write_count_reg == 0` 走到最后一拍时，RTL 检查 `if (s_axi_wr.bready || !s_axi_wr.bvalid)`：只要 B 通道当前空闲（`!bvalid`）或者主机正准备在本拍接走上一笔（`bready`），就可以在当前拍直接锁存 `s_axi_bid_next = write_id_reg; s_axi_bvalid_next = 1'b1; s_axi_awready_next = 1'b1;` 并回到 `WRITE_STATE_IDLE`，省掉停在 `WRITE_STATE_RESP` 的一拍开销。实测中这条路径生效了 —— §5.3 的 `E8` 拍: W 的 last 拍握手, 紧接着下一拍周期沿采样后 `B v1 r1` 出现，状态已从 BURST(1) 回到 IDLE(0)。
 
-这就是为什么 `WRITE_STATE_RESP` 在典型场景下几乎不会被用到: 只有当 `bready` 慢于数据时才需要它顶一拍。
+只有当上一笔 B 响应还滞留在输出寄存器（`s_axi_wr.bvalid == 1 && !s_axi_wr.bready`）无法覆盖写时，FSM 才必须进入 `WRITE_STATE_RESP` 等待 `bready` 释放 B 通道。
 
 **读侧(2 态)与 `rlast`**:
 
 ```systemverilog
-s_axi_rlast_next = read_count_reg == 0;     // 计数到 0 就是最后一拍
+s_axi_rlast_next = read_count_reg == 0;     // 下个周期送出的那拍是否为最后一拍
 ```
 
-注意 `rlast` 是**组合**从计数推出的, 所以它和最后一拍 `rdata` 同拍出现(实测 `E15`)。
+注意 `s_axi_rlast_next` 虽然是组合算出，但最终驱动输出的是**寄存版 `s_axi_rlast_reg`**（或开启 `PIPELINE_OUTPUT` 后的 `s_axi_rlast_pipe_reg`）。它和 `s_axi_rdata_reg <= mem[read_addr_valid]` 在同一个 `posedge clk` 更新，从而与最后一拍 `rdata` 严格同拍对齐输出（实测 `E15`）。
 
 **`PIPELINE_OUTPUT` 的作用**:
 
@@ -761,7 +767,18 @@ end
 
 一次判断完成整笔写。注意那个 `!s_axil_wr.awready && !s_axil_wr.wready` —— 它是从**输出端口回读自己的 ready**, 用来自锁"本拍不重复接收"。这种写法在 AXI-Lite 里很常见, 但要注意它引入了一条"输出→输入"的反馈路径。
 
-### 5.5 `taxi_axi_dp_ram.sv`: 真双口
+### 5.5 `taxi_axi_dp_ram.sv`: 真双口与 RAM 接口家族
+
+除了内置 `mem` 阵列的 `taxi_axi_ram.sv`，`src/axi/rtl/` 还提供了一整套外接片上 SRAM / 真双口存储的模块家族：
+
+1. **RAM 接口桥（外挂外部 SRAM）**：
+   - `taxi_axi_ram_if_wr.sv` / `taxi_axi_ram_if_rd.sv`：分别把 AXI4 写通道、读通道转换成标准化的 `ram_cmd_*` / `ram_rd_resp_*` 流接口，方便直接接外部 BRAM/URAM 或异步存储器封装。
+   - ⚠️ 上游小笔误：`taxi_axi_ram_if_wr.sv:80,83` 与 `taxi_axi_ram_if_rd.sv:85,88` 里的 `$fatal` 字符串拼成了 `"AUESR_W"` / `"WUESR_W"` / `"RUESR_W"`（不影响功能，检索报错信息时别被拼写迷惑）。
+   - `taxi_axi_ram_if_rdwr.sv`：将写、读桥合二为一，共享同一个单口 RAM 端口，通过 **`INTERLEAVE`** 参数控制仲裁策略（`taxi_axi_ram_if_rdwr.sv:201-222`）：
+     - **`INTERLEAVE = 0`（突发锁死模式）**：使用 `transaction_reg` 锁定当前突发，必须等到 `ram_*_cmd_last` 握手结束才允许切向另一侧（写/读互不打断同一笔 burst）。
+     - **`INTERLEAVE = 1`（逐拍交织模式）**：借助 `last_read_reg` 记录上一拍服务方向，当读写同时有请求时在写拍与读拍之间严格轮流切换，避免某一侧长期霸占单口 RAM 造成饿死。
+
+2. **真双口 AXI4 RAM (`taxi_axi_dp_ram.sv`)**：
 
 ```systemverilog
 parameter A_PIPELINE_OUTPUT = 0, B_PIPELINE_OUTPUT = 0,
@@ -770,7 +787,7 @@ parameter A_INTERLEAVE = 0,      B_INTERLEAVE = 0,
 input wire logic a_clk, b_clk     // ← 两个独立时钟
 ```
 
-结构: 两个端口各一个 `taxi_axi_ram_if_rdwr` + 一个双口存储。`INTERLEAVE` 参数控制读写交织(读写命令交替优先级), 用来避免单侧饿死。
+结构: A/B 两个端口各自例化一个 `taxi_axi_ram_if_rdwr` 转出内部 RAM 命令/读响应接口，再接入双口存储阵列的 Port A 和 Port B。
 
 `AUSER_W` 的取法很有意思:
 
@@ -782,6 +799,10 @@ localparam AUSER_W = s_axi_wr_a.AWUSER_W > s_axi_rd_a.ARUSER_W
 因为 `ram_cmd_auser` 是**读写共用**的一根线, 它必须容得下两者中较宽的那个。
 
 未用端口直接悬空: `.ram_cmd_lock(), .ram_cmd_cache(), .ram_cmd_prot(), .ram_cmd_qos(), .ram_cmd_region(), .ram_cmd_auser()` —— SystemVerilog 里空连接是合法的, 这比定义一堆 dummy 信号干净。
+
+3. **真双口 AXI4-Lite RAM (`taxi_axil_dp_ram.sv`)**：
+   - 同样支持独立双时钟 `a_clk` / `b_clk` 与各自独立端口（无需 `INTERLEAVE`，因为 AXI-Lite 单拍并发度低且直接双口访问）。
+   - ⚠️ 上游 `$fatal` 自检疏漏：`taxi_axil_dp_ram.sv:61` 附近的地址宽度检查重复写了两次 `s_axil_wr_a.ADDR_W < ADDR_W` 和两次 `s_axil_rd_b.ADDR_W < ADDR_W`，漏掉了对 `s_axil_rd_a.ADDR_W` 与 `s_axil_wr_b.ADDR_W` 的检查。接入时需自行确保四个接口 `ADDR_W` 均不小于 `ADDR_W`。
 
 ---
 
@@ -985,7 +1006,7 @@ begin : bypass
     ...
 ```
 
-和 §4.1 一样, 纯直连。**注意这里仍然有一个 FSM**(用于响应通路和 user 信号的条件路由), 但数据通路是组合的。
+和 §4.1 一样, **零周期纯组合直连**（`taxi_axi_adapter_wr.sv:81-110` 与 `taxi_axi_adapter_rd.sv:79-103` 的 `bypass` 分支里**没有 FSM、没有寄存器**，所有通道信号直接 `assign` 连线；注意与 `taxi_axi_axil_adapter_wr/rd.sv` 区分 —— 后者在转成 AXI4-Lite 时即使同位宽也可能因拆分突发而保留控制逻辑）。
 
 ### 7.3 分支二: upsize —— 两个方向, 别搞混
 
@@ -1206,7 +1227,37 @@ if (CONVERT_NARROW_BURST) begin
 end
 ```
 
+**注意**: 与 `bypass` 不同，**在 `upsize`/`downsize` 分支（以及后述 `taxi_axi_axil_adapter`）里才需要 FSM**。而对于同位宽配置，`taxi_axi_adapter_wr.sv:81-110` 与 `taxi_axi_adapter_rd.sv:79-103` 的 `bypass` 分支**没有任何 FSM，也没有任何寄存器**，连 `bid`/`bresp`/`rresp` 都是纯组合连线。
+
 注意它是**逐字节**搬的 —— 因为源数据可能只点亮了部分 strobe, 必须只搬有效的那些字节, 否则会把"不该写的字节"也写下去。
+
+### 7.7 读路径 `taxi_axi_adapter_rd.sv` 对照
+
+`taxi_axi_adapter_rd.sv`（815 行）与 `_wr.sv` 结构对称，同样按 `S_BYTE_LANES` 与 `M_BYTE_LANES` 的大小关系 `generate` 出 `bypass` / `upsize` / `downsize` 三个独立分支：
+
+| 行为差异点 | `_wr.sv` (AW + W + B) | `_rd.sv` (AR + R) |
+|---|---|---|
+| 请求/数据同步 | 需缓存 AW 并按 `wstrb` 合并多拍 `wdata` 到宽总线 | 只需转发 AR；`upsize` 侧发出的窄 AR 在收回多拍窄 `rdata` 后按地址偏移拼接进宽 `rdata_next` |
+| 突发拆分/合并 | `downsize` 拆成多次或更长 burst 的窄 W；最后合并单笔 `bresp` | `downsize` 把 1 拍宽 AR 拆成多拍窄 R 后直通返回；`upsize` 把多拍窄 R 重新拼成宽 R 并在末拍给出 `rlast` |
+| 响应聚合 | `STATE_RESP` 保存最差 `bresp`（优先保留非 OKAY 错误） | 每个 segment 的 `rresp` 需按规则累加；对 `downsize` 还需在最后一个 segment 才置位 `s_axi_rd.rlast` |
+| 隐式跨层引用 | **有 5 处** `s_axi.`/`m_axi.` 拼写缺陷（§11.7） | **0 处**，纯中性实例名可一次通过 Verilator lint |
+
+### 7.8 协议转换 `taxi_axi_axil_adapter_wr/rd.sv`
+
+`taxi_axi_axil_adapter_wr.sv`（776 行）和 `taxi_axi_axil_adapter_rd.sv`（666 行）把上游完整 **AXI4 从口**降级成下游 **AXI4-Lite 主口**（无 `id`、`len`、`size`、`burst`、`cache`）。
+
+1. **为什么同位宽也有 FSM (`translate` 分支)**：即使 `AXIL_BYTE_LANES == AXI_BYTE_LANES`，上游 AXI4 依然可能发来 `awlen > 0` / `arlen > 0` 的多拍突发（FIXED/INCR/WRAP）。由于 AXI4-Lite 每次只能做 1 拍传输，模块必须用 FSM（`STATE_IDLE` / `STATE_DATA` / `STATE_RESP` 等）把一笔 AXI4 burst 拆成多笔独立的单拍 AXI4-Lite 访问，`addr_reg` 每拍按 `1 << burst_size_reg` 递增，再将最后聚合出的单个 `bresp`（带锁存的 `id_reg` 回填 `bid`）或逐拍 `rdata`/`rlast`/`rresp`/`rid` 返回给 AXI4 上游。
+2. **协议降级 + 位宽转换合一**：除 `translate` 外，同样支持 `upsize`（`CONVERT_BURST` / `CONVERT_NARROW_BURST` 控制窄传输是否重打包成宽 AXI-Lite 写入）和 `downsize`（1 拍宽 AXI4 拆成多笔窄 AXI4-Lite）。
+3. **写数据同步要求**：写路径会同时在 `STATE_IDLE` / `STATE_DATA` 协调 `s_axi_wr` 的 AW/W 通道与 `m_axil_wr` 的 `awvalid`/`wvalid`，直到下游 `m_axil_wr.bvalid` 返回后才推进下一个 segment 或完成整笔 `s_axi_wr.bvalid`。
+
+### 7.9 AXI-Lite 位宽转换与逆向升格
+
+| 模块 | 方向与端口 | 核心机制 |
+|---|---|---|
+| `taxi_axil_adapter_wr.sv` (403 行)<br>`taxi_axil_adapter_rd.sv` (334 行) | AXI4-Lite → AXI4-Lite | 同宽为 `bypass` 直连；不等宽时做单拍↔多拍 `upsize`/`downsize` 拆分或按对齐切片提取目标字节。⚠️ 两文件各含 1 处 `m_axil.` 隐式跨层引用（`_wr.sv:340`, `_rd.sv:284`）。 |
+| `taxi_axil_axi_adapter_wr.sv` (431 行)<br>`taxi_axil_axi_adapter_rd.sv` (359 行) | AXI4-Lite → AXI4 | 逆向升格桥，与 §10.4 对应：补齐 AXI4 缺失字段（`awid/arid='0`、`awlen/arlen='0`、`awburst=2'b01`、`awcache=4'b0011`、`wlast=1'b1`），并支持不等宽下的拆分/切片。⚠️ 同样各含 1 处 `m_axi.` 隐式跨层引用（`_wr.sv:368`, `_rd.sv:309`）。 |
+
+> 实战提示：当主控是 AXI4-Lite、外设或互联是 AXI4 且位宽不同，优先直接用一个 `taxi_axil_axi_adapter_wr/rd`，不要先接 `taxi_axil_adapter` 再接 `axil_axi_1s`，可以省掉一级 FSM 延迟。
 
 ---
 
@@ -1581,6 +1632,28 @@ else if (ARB_BLOCK && ARB_BLOCK_ACK && grant_valid && ((grant_reg & ack) == 0)) 
 
 > 第 6 条是很容易漏的细节: 造错误响应时**必须把 `awid` 记住并回填到 `bid`**。代码里对应 `decerr_m_axi_bid_reg`。
 
+### 8.9 Crossbar 读路径 `M_ISSUE` 与 AXI-Lite 双 FIFO 架构
+
+#### 1. `taxi_axi_crossbar_rd.sv`（521 行）与写侧的关键差异
+读侧与 §8.1–§8.7 架构高度对称：每条从接口例化一个 `taxi_axi_crossbar_addr` 做地址译码、安全位检查（`arcache`/`arprot[1]`）与并发计数，但在控制复杂度上明显低于写侧：
+- **没有数据下行分支**：AR 一经译码且通过 `M_ISSUE`（默认 4）并发槽位检查即发往下游 `m_axi_rd[j]`，不存在写侧“AW 与 W 谁先谁后、需要 `w_select_reg` 粘住 W 通路”的问题。
+- **返送路由全靠 `rid` 与 `M_ISSUE`**：从下游回来的 R beat 自带拼接后的高位路由前缀，crossbar 直接解出来源 slave 索引送入下行仲裁；而 `m_rc_*` 的虚拟从机队列只在发生地址未命中或 `M_CONNECT` 未连时生成 `decerr` 响应（`rdata='0`, `rresp=2'b11`, `rlast` 按 `arlen` 计数）。
+
+#### 2. `taxi_axil_crossbar_wr/rd.sv`（546 / 541 行）：没有 ID 怎么并发路由？
+AXI4-Lite 协议没有 `awid/bid/arid/rid`，从机返回的 B/R 里**不携带任何来源路由信息**。为了依然支持多在途事务（`S_ACCEPT` 与 `M_ISSUE`），`taxi_axil_crossbar` 放弃了写/读返回 ID 解码，改用**双分布式 RAM FIFO 严格保序**（`taxi_axil_crossbar_wr.sv:170-260` 附近与 `_rd.sv` 对称）：
+
+```
+S 侧 (per-slave):                        M 侧 (per-master):
+AR/AW 译码发出                           接到任意 S 发来的 AR/AW
+  ├── 正常或 DECERR ──▶ 写入 s_ifaces FIFO   └──▶ 写入 m_ifaces FIFO
+  │    存 {m_select, decerr}                      存 {s_grant_index}
+  ▼                                               ▼
+B/R 返回时直接按 FIFO 队头                  从机吐出 B/R 时从 m_ifaces FIFO
+m_select 选通下行或生成 DECERR              弹队头，得知该还给哪个 S
+```
+
+- **两套 FIFO 缺一不可**：`m_ifaces` FIFO（深度按 `M_ISSUE` 推算）保证每个下游从机收到的多笔请求**严格 FIFO 返还**给当初获胜的那个 master（对应 `a_grant_index`）；`s_ifaces` FIFO（深度按 `S_ACCEPT` 推算）则保证每个上游主机看到的响应顺序**严格等于它自己发出 AW/AR 的顺序**（包含穿插进来的内部 `DECERR`），避免多个下游快慢不同导致无 ID 总线响应错乱。
+
 ---
 
 ## §9 Interconnect: 共享通路交换
@@ -1766,19 +1839,25 @@ end
 STATE_IDLE / STATE_DECODE / STATE_READ / STATE_READ_DROP / STATE_WAIT_IDLE
 ```
 
-`STATE_READ` 里的一个细节值得注意:
+`STATE_READ` 里的一个细节值得注意(`taxi_axi_interconnect_rd.sv:428-438`):
 
 ```systemverilog
+// STATE_DECODE:
+m_axi_rready_next[m_select_reg] = s_axi_rready_int_early;
+...
+// STATE_READ:
 m_axi_rready_next[m_select_reg] = s_axi_rready_int_early;
 ```
 
-用的是 **`_early` 前瞻信号**, 而不是寄存后的 `s_axi_rready_reg`。这意味着 interconnect 的 R 通道有**组合直通路径**(上游 rready → 下游 rready), 而 crossbar 的 B/R 走寄存器打分。
+这里用的 **`s_axi_rready_int_early`** 是输出端 skid buffer（`taxi_axi_register_rd` 同款“临时寄存+输出 ready”结构）给出的组合前瞻就绪信号，再经过一次寄存器打拍变成 `m_axi_rready_reg` 驱动下游 `m_axi_rd[m].rready`。因此 interconnect 的 downstream `rready` 仍然是**寄存输出**（不会形成上/下游纯组合环），只是借 `_early` 前瞻少等了一拍 skid 状态更新。
 
-**为什么可以这样**: interconnect 只有一条通路, 组合路径不构成环(不像 crossbar 有多路 mux 可能形成环)。所以这里可以激进一点, 省一拍延迟。
+**顺便记住两个 interconnect 上游小细节**：
+1. 在 `taxi_axi_interconnect_rd.sv:429` 的 `STATE_DECODE` 里，代码用的是 `m_axi_rready_next[m_select_reg]`（而 `m_select_next` 要在下一拍才锁入 `m_select_reg`；对比 `taxi_axil_interconnect_rd.sv:365` 则改成了 `m_select_next`）。因为下游 `m_axi_arvalid_reg` 要到进 `STATE_READ` 后才正式发出，实际通常不影响功能，但在读波形时看到旧端口短暂拉高一拍 `rready` 别奇怪。
+2. 在 `taxi_axil_interconnect_wr.sv:256` 中，`m_axil_wr[n].wuser` 的条件门控写成 `AWUSER_EN ? axil_wuser_reg : '0`（误用了 `AWUSER_EN` 而非 `WUSER_EN`）。如果你的设计单独关闭 `AWUSER_EN` 而只开 `WUSER_EN`，这里会被清零。
 
 ---
 
-## §10 Tie / 1s 封装 / 双口 RAM
+## §10 Tie / 1s 封装 / APB 桥接与 AXI4 vs AXI-Lite 对照
 
 ### 10.1 Tie: 位宽适配器
 
@@ -1929,6 +2008,27 @@ assign m_axi_wr.wlast   = 1'b1;        // 单拍必然 last
 
 `awlen=0` + `wlast=1` 是配对的最小合法突发。
 
+### 10.5 `taxi_axil_apb_adapter.sv`：AXI4-Lite 到 APB 桥
+
+`taxi_axil_apb_adapter.sv`（747 行）将一组读写分离的 `taxi_axil_if`（`s_axil_wr` + `s_axil_rd`）桥接到单个共享读写的 `taxi_apb_if.mst`（APB2/3/4：`psel`、`penable`、`pwrite`、`paddr`、`pwdata`、`pstrb`、`prdata`、`pready`、`pslverr` 及可选 user 信号）：
+
+- **三分支结构**：根据 `APB_BYTE_LANES` 与 `AXIL_BYTE_LANES` 的关系同样分成 `translate`（等宽直转）、`upsize`（APB 更宽，写入时映射对应 byte lane + `pstrb`，读取时从对应段抽取）和 `downsize`（AXIL 更宽，拆成多拍 APB 访问并用 `current_seg_reg` / `data_reg` / `strb_reg` 拼装数据、累积 `s_axil_resp_reg`）。
+- **双相 APB 状态机 (`STATE_IDLE` / `STATE_DATA`)**：由于 APB 是共享总线且固定为 Setup phase（`psel=1, penable=0`）→ Access phase（`psel=1, penable=1`，等待 `pready`）两拍协议，内部使用 `last_read_reg` 在读写同时到达时轮流仲裁（避免某一方饿死）。
+- **`PSLVERR` 映射**：APB 从机返回 `pslverr=1` 时映射成 AXI-Lite 的 `AXI_RESP_SLVERR`（`2'b10`），否则为 `AXI_RESP_OKAY`（`2'b00`）。
+
+### 10.6 AXI4 vs AXI4-Lite 家族矩阵速查
+
+| 功能定位 | AXI4 模块 | AXI4-Lite 对应模块 | 核心设计差异 |
+|---|---|---|---|
+| 接口定义 | `taxi_axi_if.sv` | `taxi_axil_if.sv` | Lite 去掉 ID、Burst、Size、Lock、Cache、QoS、Region、Last |
+| 寄存器切片 | `taxi_axi_register(_wr/_rd)` | `taxi_axil_register(_wr/_rd)` | Lite 同为 `REG_TYPE=0/1/2`，通道少信号、逻辑更轻量 |
+| 异步/同步 FIFO | `taxi_axi_fifo(_wr/_rd)` 等 | —（通常直接寄存器切片或转 AXI4） | FIFO 主要面向突发流量吸收 |
+| 块 RAM / 接口 | `taxi_axi_ram` / `_dp_ram` / `_ram_if_*` | `taxi_axil_dp_ram` | Lite 无突发计数器，单拍组合判定 + 输出打拍即可 |
+| 位宽适配 | `taxi_axi_adapter(_wr/_rd)` | `taxi_axil_adapter(_wr/_rd)` | 跨协议互转另配 `taxi_axi_axil_adapter_*` 与 `taxi_axil_axi_adapter_*` |
+| 全连接 Crossbar | `taxi_axi_crossbar(_wr/_rd)` | `taxi_axil_crossbar(_wr/_rd)` | AXI4 靠 ID 前缀拼接路由响应；Lite 靠双 FIFO 严格保序 |
+| 共享通路互联 | `taxi_axi_interconnect(_wr/_rd)` | `taxi_axil_interconnect(_wr/_rd)` | 同一时刻只允许 1 笔在途，单状态机串联 AW/W/B 与 AR/R |
+| 从口端接 `tie` | `taxi_axi_tie_*` | `taxi_axil_tie_*` | 未用主/从端口合法钳位（返回 DECERR 或零驱动） |
+
 ---
 
 ## §11 参数联动速查与踩坑清单
@@ -2035,10 +2135,13 @@ if (M_ID_W < S_ID_W+$clog2(S_COUNT))
     $fatal(0, "Error: M_ID_W must be at least $clog2(S_COUNT) larger than S_ID_W (instance %m)");
 ```
 
-**坏消息: `taxi_axi_interconnect_wr/rd.sv` 没有这条检查**(`_wr.sv` 只有 3 条 `$fatal`: ADDR_W/DATA_W/STRB_W 不匹配; `_rd.sv` 多一条 M_REGIONS 的, 都不是 ID 宽度)。interconnect 也会做 ID 拼接, 所以**用 interconnect 时必须自己算**: 4 个 slave 各 8 位 ID → 下游至少 10 位。这是 crossbar 和 interconnect 一个容易被忽略的差异。
+**需要区分 crossbar 与 interconnect 在 `ID_W` 上的真实差异**:
+- **crossbar** 做全并发矩阵路由，必须把来源从口编号拼进下游 ID，因此要求 `M_ID_W >= S_ID_W + $clog2(S_COUNT)`，且有 `$fatal` 守卫。
+- **interconnect** 因为同一时刻只放行 1 笔事务（`taxi_arbiter` 以 `ack = state_reg == STATE_WAIT_IDLE ? '1 : '0` 锁死总线直到 B/R 结束），所以它**不做 ID 拼接**，而是直接透传 `m_axi_wr[n].awid = axi_id_reg`、`s_axi_wr[n].bid = axi_id_reg`（读侧同理）。因此它**不要求**额外预留 `$clog2(S_COUNT)` 位！
+- **interconnect 真正漏掉的 `$fatal` 检查**：它只检查了 `ADDR_W` / `DATA_W` / `STRB_W`（`_rd.sv` 多一条 `M_REGIONS`），却**没有检查 `M_ID_W < S_ID_W`**。如果你误把下游 `M_ID_W` 配得比 `S_ID_W` 窄，高位 ID 会被**静默截断**，返回的 `bid`/`rid` 高位全 0 而无法通过常规参数断言报出。
 
 ```systemverilog
-// crossbar 有, interconnect 没有:
+// crossbar 检查了 M_ID_W < S_ID_W + $clog2(S_COUNT), interconnect 连 M_ID_W < S_ID_W 都没查:
 localparam S_ID_W = s_axi_wr[0].ID_W;      // crossbar_wr.sv:89
 localparam M_ID_W = m_axi_wr[0].ID_W;      // :90
 ```
@@ -2055,13 +2158,18 @@ localparam M_ID_W = m_axi_wr[0].ID_W;      // :90
 
 §1.5 说的死循环。这是写 TB 时最常见的坑。
 
-**⑦ 用 verilator 编多 slave 的 crossbar**
+**⑦ 用旧版 verilator 编多 slave 的 crossbar（Verilator 5.050 已解决）**
 
-verilator 5.032 不支持 `interface 数组` 端口(§1.4)。要么用 `_1s` 版本, 要么用商业仿真器。
+apt 默认旧版 `verilator 5.032` 不支持 `interface 数组` 端口。**本机已升级至 Verilator 5.050**，实测 `taxi_axi_crossbar` 4x4 cocotb 测试已可直接编译通过并跑通；如果仍受限于旧版工具链，再考虑 `_1s` 版本或商业仿真器。
 
-**⑧ `$fatal` 里的 `%m`**
+**⑧ `$fatal` 里的 `%m`（Verilator 5.050 已解决）**
 
-verilator 5.032 对 `$fatal(0, "... (instance %m)")` 报 `can't convert a SCOPENAME to constant`。绕过办法: 拷一份源码去掉 `%m`(我实测用的办法), 或者升级 verilator。
+旧版 `verilator 5.032` 对 `$fatal(0, "... (instance %m)")` 报 `can't convert a SCOPENAME to constant`；**Verilator 5.050 已原生支持 `%m`**，无需再手动复制源码删 `%m`。
+
+**⑨ 顺手避坑的上游 RTL 拼写小瑕疵**：
+- `taxi_axi_register_wr.sv:239` 内部前瞻信号拼成了 `s_axi_awready_eawly`（模块内外声明和使用拼写一致，功能无碍，但全文检索 `early` 时会漏掉这一行）。
+- `taxi_axil_interconnect_wr.sv:256`：`wuser` 输出误用了 `AWUSER_EN ? axil_wuser_reg : '0`（见 §9.5）。
+- `taxi_axil_dp_ram.sv:61`：Port B 读 / Port A 读 `ADDR_W` 检查缺失（见 §5.5）。
 
 ---
 
@@ -2139,7 +2247,7 @@ taxi_axi_if #(...) s_axi(), m_axi();   // 声明即接端口
 
 #### 四个实验, 把机制钉死
 
-以下全部是本机 verilator 5.032 实测, 命令都可复现。
+以下实验在最初旧版 verilator 5.032 下测出，**升级至 Verilator 5.050 后以中性实例名 `s_if`/`m_if` 复测依然报出完全一致的 7 条 `%Error`**（`:730`×2、`:732`×2、`:736`、`:737`、`:757`，区别仅在于 5.050 额外给出 `Suggested alternative: 's_axi_wr' / 'm_axi_wr'`）。命令全部可复现：
 
 **实验一: 放一个"诱饵"就能编过。** 让 DUT 的真实端口接 `real_s` / `real_m`, 另外在顶层**凭空**声明两个完全无关的 8 位接口实例, 只为了让名字存在:
 
@@ -2315,7 +2423,7 @@ def test_taxi_axi_fifo(request, data_w, delay):
 
 问题不在测试结果, 而在这份代码的**正确性依赖一个没写进端口列表的名字**。测试证明的是"在作者这套 TB 里对", 不是"这个模块对"。一旦有人在自己工程里把顶层接口叫 `axi_slv`, 同一份 RTL 就连编都编不过(编译矩阵里的 7 条)。
 
-> 我这里**没有**跑成这些 cocotb 测试(本机 cocotb 2.1.0 要求 verilator ≥ 5.036, 见 §1.4)。上面"测试会通过"是由机制推出的判断; 另一侧的**编译矩阵与诱饵 A/B 实验是我实测的**。
+> 验证闭环更新：此前受旧版 verilator 5.032 限制未能运行 cocotb；**在升级 Verilator 5.050 后已实测跑通上述 `taxi_axi_ram` 与 `taxi_axi_crossbar` 的 cocotb 回归（见 §1.4 与 §12.8）**，而诱饵 A/B 实验与中性实例名 `s_if`/`m_if` 的 7 条报错在 Verilator 5.050 下依然 100% 复现 —— 这印证了"工具链升级不改变 RTL 隐式跨层引用缺陷本身"。
 
 **② "读得懂"和"编得过"是两条独立的验证线。**
 
@@ -2443,8 +2551,8 @@ verilator --binary --timing -j 4 -Wno-fatal --top-module tb_adapter_wr \
 **预期**: 见 §7.3 的表 —— 4 拍 32 位在 C9 合成 1 拍 128 位。
 
 **改着玩**:
-- 把 `CONVERT_NARROW_BURST` 改成 0, 观察不再合并(而是窄传输直通, `m_axi.awlen` 保持 3)。
-- 把 `CONVERT_BURST` 改成 0, 同上。
+- 把 `CONVERT_NARROW_BURST` 改成 0 **并且** 把激励里的 `awsize` 从 `2`（4 字节整拍）改窄成 `0`（1 字节）或 `1`（2 字节），才能观察到不再合并（而是窄传输直通，`m_axi.awlen` 保持 3）。注意：如果保持 `tb_adapter_wr.sv` 默认的 `awsize=2`（即等于 `S_BURST_SIZE` 的全宽突发），仅改 `CONVERT_NARROW_BURST=0` 依然会触发合并！
+- 把 `CONVERT_BURST` 改成 0, 直接观察所有突发都不再合并（`m_axi.awlen` 保持 3）。
 - 加入 `awcache[1]=0` 的激励, 观察 `CONVERT_BURST=1` 也不合并 —— 这验证了 §7.6 的 `awcache[1]` 门控。
 
 ### 12.5 实验五: 自己写一个 AXI 从机(★★★★)
@@ -2530,6 +2638,26 @@ verilator --lint-only -Wno-fatal --top-module e128_32 taxi_axi_if.sv taxi_axi_ad
 外壳只有 8 行(接口声明 + DUT 例化), 一分钟能写一个。**这一分钟能买到的东西, 比读十遍代码多** —— §11.7 那 11 行隐式跨层次引用就是这样在几秒内暴露的, 而它们在这份代码里已经躺了很久。
 
 **关键是外壳里的实例名**: 上面前两条命令如果写成 `s_axi`/`m_axi`(作者 TB 那套名字), 那 7 条错误**一条都不会出现** —— 隐式跨层次引用会替你把它们藏起来。所以外壳里的实例名要**故意用你工程里会用的名字**(`s_if`/`m_if`、`axi_slv`/`axi_mst`), 甚至刻意每次换一个, 才能看出有没有跨层引用。另外 `--timing` 别省, 否则含 `always #5` 的外壳会先报一串 `%Error-NEEDTIMINGOPT`。
+
+### 12.8 实验八: Cocotb + Pytest 随机回归与 FST 波形（★★★）
+
+在升级 Verilator 5.050 + liblz4 之后，你可以直接运行仓库自带的 cocotb 回归并导出标准 `.fst` 波形：
+
+```bash
+# 1. 运行 taxi_axi_ram 32-bit 用例（已在本机实测 PASSED）
+.venv/bin/pytest src/axi/tb/taxi_axi_ram/test_taxi_axi_ram.py -k "32" -v
+
+# 2. 按用例名精确过滤运行 taxi_axi_crossbar 4x4 8-bit 压力测试（已实测 PASSED）
+COCOTB_TEST_FILTER=run_test_stress .venv/bin/pytest \
+  src/axi/tb/taxi_axi_crossbar/test_taxi_axi_crossbar.py -k "4-4-8" -v
+
+# 3. 导出 FST 波形到 dump.fst（支持 gtkwave / surfer 直接读取）
+cd src/axi/tb/taxi_axi_ram
+make SIM=verilator WAVES=1
+ls -lh dump.fst
+```
+
+> ⚠️ 运行完记得清理各 `tb/` 目录生成的 `sim_build/`、`dump.fst` 与 `results.xml`，避免把构建产物留在版本库目录里。
 
 ## 附录 A 文件清单与依赖
 
